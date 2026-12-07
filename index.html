@@ -18,7 +18,7 @@
   --integ:#4fd1c5; --integ-soft:rgba(79,209,197,.14);
   --radius:16px;
   --font-mono:"ui-monospace","SFMono-Regular","Cascadia Mono","JetBrains Mono",Menlo,Consolas,monospace;
-  --font-math:"Cambria Math","STIX Two Math","Times New Roman",Georgia,serif;
+  --font-math:"Cambria Math","STIX Two Math","Latin Modern Math","Times New Roman",Georgia,"Segoe UI Symbol","Apple Symbols","Noto Sans Symbols2","Noto Sans Math",serif;
 }
 *{box-sizing:border-box;margin:0;padding:0}
 html{scroll-behavior:smooth}
@@ -51,13 +51,14 @@ a{color:var(--teal);text-decoration:none}
 .mexpr sup{font-size:.68em;vertical-align:super;line-height:0}
 .mexpr sub{font-size:.68em;vertical-align:sub;line-height:0}
 .mexpr sup sup{font-size:.82em}
-.mfrac{display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;margin:0 .14em;line-height:1.12;font-size:.94em}
-.mfrac>.mnum{border-bottom:1.4px solid currentColor;padding:0 .24em}
-.mfrac>.mden{padding:0 .24em}
+.mfrac{display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;margin:0 .16em;line-height:1.28;font-size:.94em}
+.mfrac>.mnum{border-bottom:1.4px solid currentColor;padding:0 .26em .1em}
+.mfrac>.mden{padding:.1em .26em 0}
+.mfrac>.mden .msqrt{margin-top:.16em}   /* 分母是根号时，别让根号的上划线和分数线粘成一条 */
 .mfrac .mfrac{font-size:.9em}
 .msqrt{display:inline-flex;align-items:stretch;margin:0 .04em}
 .msqrt>.mrad{font-size:1.12em;line-height:1;align-self:center;padding-right:.02em}
-.msqrt>.mbody{border-top:1.4px solid currentColor;padding:0 .18em;margin-left:-.06em;display:inline-flex;align-items:center}
+.msqrt>.mbody{border-top:1.4px solid currentColor;padding:.12em .2em 0;margin-left:-.06em;display:inline-block;white-space:nowrap}
 .mspace{display:inline-block;width:.22em}
 .mop{font-family:var(--font-mono);font-style:normal}
 
@@ -763,6 +764,12 @@ function parseTex(tex){
     }
     if(cmd === "\\left" || cmd === "\\right") return "";
     if(cmd === "\\,") return '<span class="mspace"></span>';
+    /* 函数名前面如果紧挨着字母/数字/右括号，补一个细空格：sin x\cos x → sin x cos x */
+    const FN = ["\\sin","\\cos","\\tan","\\cot","\\sec","\\csc","\\ln","\\log","\\arcsin","\\arccos","\\arctan"];
+    if(FN.indexOf(cmd) !== -1){
+      const need = /[A-Za-z0-9)\]}>]$/.test(out);
+      return (need ? '<span class="mspace"></span>' : "") + '<span class="mop">' + escHTML(SYMBOLS[cmd]) + '</span>';
+    }
     const v = SYMBOLS[cmd];
     if(v !== undefined){
       const isInt = cmd === "\\int";
