@@ -1289,9 +1289,9 @@ function route(){
   if(hash === "ranking"){
     renderRanking();
     Board.sync();
-    startBoardPoll();
+    startBoardLive();
   }else{
-    stopBoardPoll();
+    stopBoardLive();
   }
   if(hash === "formula") renderFormula();
   /* 离开答题页就停表（不计入用时、也不会在后台被判超时），回来接着走 */
@@ -1442,13 +1442,15 @@ function mergeRankLists(a, b){
    ===== 共享榜单（所有人自动同榜）======================
    -----------------------------------------------------
    后端：ntfy.sh 公开频道（免注册、国内可达、CORS 全开、消息保留 12 小时）
-   不需要房间号：所有设备默认写同一个频道，交卷即上榜，
-   打开排行榜就能看到所有人，每 8 秒自动刷新。
+   不用房间号：所有设备写同一个频道，交卷即上榜。
+   实时：排行榜页用 SSE 长连接接收新成绩（不轮询），
+         避免同一 WiFi 下很多人轮询把 ntfy 打到 429；
+         SSE 不可用或断开时退回 20 秒一次的慢速轮询。
    ===================================================== */
 const BOARD_TOPIC = "gk-hs-4db6c2d9ed";
 const BOARD_URL = "https://ntfy.sh/" + BOARD_TOPIC;
 const BOARD_TTL_H = 12;
-const BOARD_POLL_MS = 8000;
+const BOARD_POLL_MS = 20000;   /* 仅 SSE 不可用时的兜底轮询间隔 */
 
 const Board = {
   status: "off",      // off | sync | ok | err
@@ -1456,6 +1458,10 @@ const Board = {
   busy: false,
   errMsg: "",
   pollTimer: null,
+  stream: null,
+  reconnectTimer: 0,
+  _pending: null,
+  _flushTimer: 0,
 
   async pull(){
     const res = await fetch(BOARD_URL + "/json?poll=1&since=" + BOARD_TTL_H + "h", {cache: "no-store"});
@@ -1505,11 +1511,74 @@ const Board = {
     }catch(e){
       this.status = "err";
       this.errMsg = (e && e.message) ? e.message : "网络异常";
+      if(this.errMsg.indexOf("429") >= 0) this.errMsg = "请求太频繁（429），稍后自动重试";
       setBoardUI("err", this.errMsg);
       if(location.hash === "#result") updateResultBoardHint();
     }finally{
       this.busy = false;
     }
+  },
+
+  /* 把 SSE 送来的记录攒一小会儿再合并渲染，避免大量消息时反复重画 */
+  applyRemote(records){
+    if(!records || !records.length) return;
+    this._pending = (this._pending || []).concat(records);
+    clearTimeout(this._flushTimer);
+    this._flushTimer = setTimeout(() => {
+      const batch = this._pending || [];
+      this._pending = null;
+      saveRankList(mergeRankLists(loadRank(), batch));
+      this.lastSync = Date.now();
+      this.status = "ok";
+      this.errMsg = "";
+      setBoardUI("ok");
+      if(location.hash === "#ranking") renderRanking();
+      if(location.hash === "#result") updateResultBoardHint();
+    }, 150);
+  },
+
+  /* SSE 长连接：连上后 ntfy 会把最近 12 小时的消息推一遍，之后有新的就推 */
+  openStream(){
+    if(this.stream || !window.EventSource) return !!this.stream;
+    try{
+      const es = new EventSource(BOARD_URL + "/sse?since=" + BOARD_TTL_H + "h");
+      this.stream = es;
+      es.onopen = () => {
+        this.lastSync = Date.now();
+        this.status = "ok";
+        this.errMsg = "";
+        setBoardUI("ok");
+      };
+      es.onmessage = (ev) => {
+        try{
+          const o = JSON.parse(ev.data);
+          if(o && o.event === "message" && o.message){
+            const r = JSON.parse(o.message);
+            if(r && r.id && r.name && typeof r.score === "number") this.applyRemote([r]);
+          }
+        }catch(e){}
+      };
+      es.addEventListener("error", () => {
+        this.closeStream();
+        this.status = "err";
+        this.errMsg = "实时连接中断，正在重试…";
+        setBoardUI("err", this.errMsg);
+        startBoardPoll();                     /* 兜底：先慢速轮询 */
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = setTimeout(() => {
+          if(location.hash === "#ranking" && !document.hidden) startBoardLive();
+        }, 15000);
+      });
+      return true;
+    }catch(e){
+      this.stream = null;
+      return false;
+    }
+  },
+  closeStream(){
+    if(this.stream){ try{ this.stream.close(); }catch(e){} this.stream = null; }
+    if(this._flushTimer){ clearTimeout(this._flushTimer); this._flushTimer = 0; }
+    this._pending = null;
   }
 };
 
@@ -1525,14 +1594,25 @@ function setBoardUI(state, msg){
   if(!desc) return;
   if(st === "sync"){ desc.textContent = "正在与共享榜单同步…"; return; }
   if(st === "err"){
-    desc.textContent = "连不上共享榜单（" + (msg || Board.errMsg || "网络异常") + "），当前只显示本机记录；交卷后会自动重试。";
+    desc.textContent = "连不上共享榜单（" + (msg || Board.errMsg || "网络异常") + "），当前只显示本机记录；恢复后会自动重连。";
     return;
   }
   const t = Board.lastSync ? new Date(Board.lastSync).toLocaleTimeString("zh-CN", {hour12: false}) : "—";
-  desc.textContent = "已连接 · 最近 " + BOARD_TTL_H + " 小时共 " + loadRank().length +
-    " 条记录 · 上次同步 " + t + " · 每 " + (BOARD_POLL_MS / 1000) + " 秒自动刷新";
+  desc.textContent = "已连接 · 最近 " + BOARD_TTL_H + " 小时共 " + loadRank().length + " 条记录 · 上次同步 " + t +
+    " · " + (Board.stream ? "实时更新" : "每 " + (BOARD_POLL_MS / 1000) + " 秒自动刷新");
 }
 
+/* 排行榜页：优先 SSE 长连接；不支持或失败时退回慢速轮询 */
+function startBoardLive(){
+  if(location.hash !== "#ranking") return;
+  if(window.EventSource && Board.openStream()) return;
+  startBoardPoll();
+}
+function stopBoardLive(){
+  Board.closeStream();
+  stopBoardPoll();
+  if(Board.reconnectTimer){ clearTimeout(Board.reconnectTimer); Board.reconnectTimer = 0; }
+}
 function startBoardPoll(){
   if(Board.pollTimer) return;
   Board.pollTimer = setInterval(() => {
@@ -1547,10 +1627,14 @@ function stopBoardPoll(){
 
 $("#btnSyncNow").addEventListener("click", () => { Board.sync(); });
 
-/* 回到页面时补一次同步 */
+/* 回到页面时补一次同步（并补上可能断掉的实时连接） */
 window.addEventListener("focus", () => {
-  if(!document.hidden && location.hash === "#ranking") Board.sync();
+  if(!document.hidden && location.hash === "#ranking"){ Board.sync(); startBoardLive(); }
 });
+document.addEventListener("visibilitychange", () => {
+  if(!document.hidden && location.hash === "#ranking") startBoardLive();
+});
+
 /* =====================================================
    ===== 游戏逻辑 =======================================
    ===================================================== */
