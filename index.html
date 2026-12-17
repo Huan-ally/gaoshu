@@ -1447,11 +1447,14 @@ function mergeRankLists(a, b){
    实时：排行榜页用 SSE 长连接接收新成绩（不轮询），
          SSE 不可用或断开时退回 20 秒一次的慢速轮询。
    ===================================================== */
-const BOARD_TOPIC = "gk-hs-9a3c1f7b";
-const BOARD_HOSTS = ["https://ntfy.envs.net", "https://ntfy.mzte.de", "https://ntfy.sh"];
+let BOARD_TOPIC = "gk-hs-9a3c1f7b";
+let BOARD_HOSTS = ["https://ntfy.envs.net", "https://ntfy.mzte.de", "https://ntfy.hardened.xyz", "https://ntfy.sh"];
+const BOARD_GOOD_KEY = "gaoshu_board_host_v1";
 const BOARD_TTL_H = 12;
 const BOARD_POLL_MS = 20000;   /* 仅 SSE 不可用时的兜底轮询间隔 */
 const boardUrl = (base) => base + "/" + BOARD_TOPIC;
+function boardGoodHost(){ try{ return localStorage.getItem(BOARD_GOOD_KEY) || ""; }catch(e){ return ""; } }
+function setBoardGoodHost(h){ try{ if(h) localStorage.setItem(BOARD_GOOD_KEY, h); }catch(e){} }
 
 const Board = {
   status: "off",      // off | sync | ok | err
@@ -1464,6 +1467,27 @@ const Board = {
   reconnectTimer: 0,
   _pending: null,
   _flushTimer: 0,
+
+  /* 远程配置：同目录 board.json 能覆盖频道和服务器列表（改它不用动 index.html） */
+  loadConfig(){
+    if(!window.fetch) return Promise.resolve();
+    return fetch("board.json?ts=" + Date.now(), {cache: "no-store"})
+      .then(r => (r.ok ? r.json() : null))
+      .then(cfg => {
+        if(!cfg) return;
+        if(typeof cfg.topic === "string" && /^[A-Za-z0-9_-]{3,64}$/.test(cfg.topic)) BOARD_TOPIC = cfg.topic;
+        if(Array.isArray(cfg.hosts)){
+          const hs = cfg.hosts.filter(h => typeof h === "string" && /^https:\/\//.test(h));
+          if(hs.length) BOARD_HOSTS = hs;
+        }
+      })
+      .catch(() => {});
+  },
+
+  currentHost(){
+    if(this.stream && BOARD_HOSTS[this.streamIdx]) return BOARD_HOSTS[this.streamIdx];
+    return boardGoodHost() || BOARD_HOSTS[0];
+  },
 
   parseLines(txt){
     const out = [];
@@ -1494,17 +1518,19 @@ const Board = {
     return [].concat.apply([], ok);
   },
 
-  /* 写：按 BOARD_HOSTS 顺序试，第一个成功的为准 */
+  /* 写：上次成功的主机优先，其次按 BOARD_HOSTS 顺序；成功就记住 */
   async pushOne(rec){
+    const good = boardGoodHost();
+    const order = BOARD_HOSTS.slice().sort(function(a, b){ return (b === good ? 1 : 0) - (a === good ? 1 : 0); });
     let lastErr = null;
-    for(const base of BOARD_HOSTS){
+    for(const base of order){
       try{
         const res = await fetch(boardUrl(base), {
           method: "POST",
           headers: {"Content-Type": "text/plain;charset=UTF-8"},
           body: JSON.stringify(rec)
         });
-        if(res.ok) return;
+        if(res.ok){ setBoardGoodHost(base); return; }
         lastErr = new Error("上传失败 HTTP " + res.status);
       }catch(e){ lastErr = e; }
     }
@@ -1562,12 +1588,18 @@ const Board = {
   /* SSE 长连接：连上后服务器把最近 12 小时的消息推一遍，之后有新的就推 */
   openStream(){
     if(this.stream || !window.EventSource) return !!this.stream;
+    if(!this._hostInit){
+      this._hostInit = true;
+      const gi = BOARD_HOSTS.indexOf(boardGoodHost());
+      if(gi >= 0) this.streamIdx = gi;
+    }
     if(this.streamIdx >= BOARD_HOSTS.length) this.streamIdx = 0;
     const base = BOARD_HOSTS[this.streamIdx];
     try{
       const es = new EventSource(boardUrl(base) + "/sse?since=" + BOARD_TTL_H + "h");
       this.stream = es;
       es.onopen = () => {
+        setBoardGoodHost(base);
         this.lastSync = Date.now();
         this.status = "ok";
         this.errMsg = "";
@@ -1623,7 +1655,8 @@ function setBoardUI(state, msg){
     return;
   }
   const t = Board.lastSync ? new Date(Board.lastSync).toLocaleTimeString("zh-CN", {hour12: false}) : "—";
-  desc.textContent = "已连接 · 最近 " + BOARD_TTL_H + " 小时共 " + loadRank().length + " 条记录 · 上次同步 " + t +
+  desc.textContent = "已连接 · 服务器 " + String(Board.currentHost()).replace("https://", "") +
+    " · 最近 " + BOARD_TTL_H + " 小时共 " + loadRank().length + " 条记录 · 上次同步 " + t +
     " · " + (Board.stream ? "实时更新" : "每 " + (BOARD_POLL_MS / 1000) + " 秒自动刷新");
 }
 
@@ -2327,7 +2360,7 @@ document.addEventListener("keydown", e=>{
 /* ===== 初始化 ===== */
 setBoardUI("sync");
 route();
-Board.sync();          /* 首屏就在后台连一次共享榜单 */
+Board.loadConfig().then(function(){ Board.sync(); });   /* 先读 board.json（可远程改频道和服务器），再连一次共享榜单 */
 </script>
 </body>
 </html>
