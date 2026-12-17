@@ -1463,7 +1463,7 @@ const Board = {
   errMsg: "",
   pollTimer: null,
   stream: null,
-  streamIdx: 0,
+  streams: null,
   reconnectTimer: 0,
   _pending: null,
   _flushTimer: 0,
@@ -1485,7 +1485,7 @@ const Board = {
   },
 
   currentHost(){
-    if(this.stream && BOARD_HOSTS[this.streamIdx]) return BOARD_HOSTS[this.streamIdx];
+    if(this.streams && this.streams.length) return this.streams[0].base;
     return boardGoodHost() || BOARD_HOSTS[0];
   },
 
@@ -1586,55 +1586,58 @@ const Board = {
     }, 150);
   },
 
-  /* SSE 长连接：连上后服务器把最近 12 小时的消息推一遍，之后有新的就推 */
+  /* SSE 长连接：每个服务器都订一条（任何设备写到任一服务器，这里都能实时收到） */
   openStream(){
-    if(this.stream || !window.EventSource) return !!this.stream;
-    if(!this._hostInit){
-      this._hostInit = true;
-      const gi = BOARD_HOSTS.indexOf(boardGoodHost());
-      if(gi >= 0) this.streamIdx = gi;
-    }
-    if(this.streamIdx >= BOARD_HOSTS.length) this.streamIdx = 0;
-    const base = BOARD_HOSTS[this.streamIdx];
-    try{
-      const es = new EventSource(boardUrl(base) + "/sse?since=" + BOARD_TTL_H + "h");
-      this.stream = es;
-      es.onopen = () => {
-        setBoardGoodHost(base);
-        this.lastSync = Date.now();
-        this.status = "ok";
-        this.errMsg = "";
+    if(!window.EventSource) return false;
+    if(!this.streams) this.streams = [];
+    const self = this;
+    BOARD_HOSTS.forEach(function(base){
+      if(self.streams.some(function(x){ return x.base === base; })) return;
+      const rec = { base: base, es: null, alive: false, retry: 0 };
+      self.streams.push(rec);
+      startOne(rec);
+    });
+    return this.streams.length > 0;
+
+    function startOne(rec){
+      let es;
+      try{ es = new EventSource(boardUrl(rec.base) + "/sse?since=" + BOARD_TTL_H + "h"); }
+      catch(e){ return; }
+      rec.es = es;
+      es.onopen = function(){
+        rec.alive = true;
+        self.lastSync = Date.now();
+        self.status = "ok";
+        self.errMsg = "";
         setBoardUI("ok");
       };
-      es.onmessage = (ev) => {
+      es.onmessage = function(ev){
         try{
           const o = JSON.parse(ev.data);
           if(o && o.event === "message" && o.message){
             const r = JSON.parse(o.message);
-            if(r && r.id && r.name && typeof r.score === "number") this.applyRemote([r]);
+            if(r && r.id && r.name && typeof r.score === "number") self.applyRemote([r]);
           }
         }catch(e){}
       };
-      es.addEventListener("error", () => {
-        this.closeStream();
-        this.streamIdx = (this.streamIdx + 1) % BOARD_HOSTS.length;   /* 换下一个服务器 */
-        this.status = "err";
-        this.errMsg = "实时连接中断，正在切换服务器重试…";
-        setBoardUI("err", this.errMsg);
-        startBoardPoll();                     /* 兜底：先慢速轮询 */
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = setTimeout(() => {
-          if(location.hash === "#ranking" && !document.hidden) startBoardLive();
-        }, 15000);
+      es.addEventListener("error", function(){
+        rec.alive = false;
+        try{ es.close(); }catch(e){}
+        rec.retry = setTimeout(function(){
+          if(location.hash === "#ranking" && !document.hidden && self.streams && self.streams.indexOf(rec) >= 0) startOne(rec);
+        }, 8000);
+        if(!self.streams.some(function(x){ return x.alive; })){
+          self.status = "err";
+          self.errMsg = "实时连接中断，正在重连…";
+          setBoardUI("err", self.errMsg);
+          startBoardPoll();
+        }
       });
-      return true;
-    }catch(e){
-      this.stream = null;
-      return false;
     }
   },
   closeStream(){
-    if(this.stream){ try{ this.stream.close(); }catch(e){} this.stream = null; }
+    (this.streams || []).forEach(function(x){ clearTimeout(x.retry); try{ if(x.es) x.es.close(); }catch(e){} });
+    this.streams = null;
     if(this._flushTimer){ clearTimeout(this._flushTimer); this._flushTimer = 0; }
     this._pending = null;
   }
@@ -1658,7 +1661,7 @@ function setBoardUI(state, msg){
   const t = Board.lastSync ? new Date(Board.lastSync).toLocaleTimeString("zh-CN", {hour12: false}) : "—";
   desc.textContent = "已连接 · 服务器 " + String(Board.currentHost()).replace("https://", "") +
     " · 最近 " + BOARD_TTL_H + " 小时共 " + loadRank().length + " 条记录 · 上次同步 " + t +
-    " · " + (Board.stream ? "实时更新" : "每 " + (BOARD_POLL_MS / 1000) + " 秒自动刷新");
+    " · " + ((Board.streams && Board.streams.length) ? "实时更新" : "每 " + (BOARD_POLL_MS / 1000) + " 秒自动刷新");
 }
 
 /* 排行榜页：优先 SSE 长连接；不支持或失败时退回慢速轮询 */
