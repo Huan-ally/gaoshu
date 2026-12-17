@@ -2359,8 +2359,11 @@ document.addEventListener("keydown", e=>{
 
 /* ===== 初始化 ===== */
 setBoardUI("sync");
-route();
-Board.loadConfig().then(function(){ Board.sync(); });   /* 先读 board.json（可远程改频道和服务器），再连一次共享榜单 */
+/* 先读 board.json（可远程改频道和服务器），再初始化路由和榜单，避免用旧频道连 SSE */
+Board.loadConfig().then(function(){
+  route();
+  Board.sync();
+});
 </script>
 </body>
 </html>
