@@ -3,7 +3,6 @@
   "hosts": [
     "https://ntfy.envs.net",
     "https://ntfy.mzte.de",
-    "https://ntfy.hardened.xyz",
     "https://ntfy.sh"
   ],
   "note": "共享榜单配置：hosts 是服务器列表（按顺序试，可增删），topic 是频道名（换一个=换一块新白板）。改这个文件即可切换，不用动 index.html。"
