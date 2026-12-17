@@ -1441,16 +1441,17 @@ function mergeRankLists(a, b){
 /* =====================================================
    ===== 共享榜单（所有人自动同榜）======================
    -----------------------------------------------------
-   后端：ntfy.sh 公开频道（免注册、国内可达、CORS 全开、消息保留 12 小时）
-   不用房间号：所有设备写同一个频道，交卷即上榜。
+   后端：公共 ntfy 服务器（免注册、CORS 全开、消息保留 12 小时）
+   ⚠ ntfy.sh 已对浏览器来源的 POST 一律返回 403 blocked，
+     所以写入放到能收浏览器请求的公共镜像上，并按顺序自动切换。
    实时：排行榜页用 SSE 长连接接收新成绩（不轮询），
-         避免同一 WiFi 下很多人轮询把 ntfy 打到 429；
          SSE 不可用或断开时退回 20 秒一次的慢速轮询。
    ===================================================== */
-const BOARD_TOPIC = "gk-hs-4db6c2d9ed";
-const BOARD_URL = "https://ntfy.sh/" + BOARD_TOPIC;
+const BOARD_TOPIC = "gk-hs-9a3c1f7b";
+const BOARD_HOSTS = ["https://ntfy.envs.net", "https://ntfy.mzte.de", "https://ntfy.sh"];
 const BOARD_TTL_H = 12;
 const BOARD_POLL_MS = 20000;   /* 仅 SSE 不可用时的兜底轮询间隔 */
+const boardUrl = (base) => base + "/" + BOARD_TOPIC;
 
 const Board = {
   status: "off",      // off | sync | ok | err
@@ -1459,14 +1460,12 @@ const Board = {
   errMsg: "",
   pollTimer: null,
   stream: null,
+  streamIdx: 0,
   reconnectTimer: 0,
   _pending: null,
   _flushTimer: 0,
 
-  async pull(){
-    const res = await fetch(BOARD_URL + "/json?poll=1&since=" + BOARD_TTL_H + "h", {cache: "no-store"});
-    if(!res.ok) throw new Error("读取失败 HTTP " + res.status);
-    const txt = await res.text();
+  parseLines(txt){
     const out = [];
     txt.split("\n").forEach(line => {
       line = line.trim();
@@ -1481,13 +1480,35 @@ const Board = {
     return out;
   },
 
+  async pullFrom(base){
+    const res = await fetch(boardUrl(base) + "/json?poll=1&since=" + BOARD_TTL_H + "h", {cache: "no-store"});
+    if(!res.ok) throw new Error("读取失败 HTTP " + res.status);
+    return this.parseLines(await res.text());
+  },
+
+  /* 从所有镜像一起读，合并去重；全挂才算失败 */
+  async pull(){
+    const results = await Promise.all(BOARD_HOSTS.map(b => this.pullFrom(b).catch(e => null)));
+    const ok = results.filter(r => r !== null);
+    if(!ok.length) throw new Error("所有服务器都连不上");
+    return [].concat.apply([], ok);
+  },
+
+  /* 写：按 BOARD_HOSTS 顺序试，第一个成功的为准 */
   async pushOne(rec){
-    const res = await fetch(BOARD_URL, {
-      method: "POST",
-      headers: {"Content-Type": "text/plain;charset=UTF-8"},
-      body: JSON.stringify(rec)
-    });
-    if(!res.ok) throw new Error("上传失败 HTTP " + res.status);
+    let lastErr = null;
+    for(const base of BOARD_HOSTS){
+      try{
+        const res = await fetch(boardUrl(base), {
+          method: "POST",
+          headers: {"Content-Type": "text/plain;charset=UTF-8"},
+          body: JSON.stringify(rec)
+        });
+        if(res.ok) return;
+        lastErr = new Error("上传失败 HTTP " + res.status);
+      }catch(e){ lastErr = e; }
+    }
+    throw lastErr || new Error("上传失败");
   },
 
   async sync(){
@@ -1512,6 +1533,7 @@ const Board = {
       this.status = "err";
       this.errMsg = (e && e.message) ? e.message : "网络异常";
       if(this.errMsg.indexOf("429") >= 0) this.errMsg = "请求太频繁（429），稍后自动重试";
+      if(this.errMsg.indexOf("403") >= 0) this.errMsg = "服务器拒绝写入（403），正在切换备用服务器";
       setBoardUI("err", this.errMsg);
       if(location.hash === "#result") updateResultBoardHint();
     }finally{
@@ -1537,11 +1559,13 @@ const Board = {
     }, 150);
   },
 
-  /* SSE 长连接：连上后 ntfy 会把最近 12 小时的消息推一遍，之后有新的就推 */
+  /* SSE 长连接：连上后服务器把最近 12 小时的消息推一遍，之后有新的就推 */
   openStream(){
     if(this.stream || !window.EventSource) return !!this.stream;
+    if(this.streamIdx >= BOARD_HOSTS.length) this.streamIdx = 0;
+    const base = BOARD_HOSTS[this.streamIdx];
     try{
-      const es = new EventSource(BOARD_URL + "/sse?since=" + BOARD_TTL_H + "h");
+      const es = new EventSource(boardUrl(base) + "/sse?since=" + BOARD_TTL_H + "h");
       this.stream = es;
       es.onopen = () => {
         this.lastSync = Date.now();
@@ -1560,8 +1584,9 @@ const Board = {
       };
       es.addEventListener("error", () => {
         this.closeStream();
+        this.streamIdx = (this.streamIdx + 1) % BOARD_HOSTS.length;   /* 换下一个服务器 */
         this.status = "err";
-        this.errMsg = "实时连接中断，正在重试…";
+        this.errMsg = "实时连接中断，正在切换服务器重试…";
         setBoardUI("err", this.errMsg);
         startBoardPoll();                     /* 兜底：先慢速轮询 */
         clearTimeout(this.reconnectTimer);
