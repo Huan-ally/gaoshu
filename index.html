@@ -1448,7 +1448,7 @@ function mergeRankLists(a, b){
          SSE 不可用或断开时退回 20 秒一次的慢速轮询。
    ===================================================== */
 let BOARD_TOPIC = "gk-hs-9a3c1f7b";
-let BOARD_HOSTS = ["https://ntfy.envs.net", "https://ntfy.mzte.de", "https://ntfy.hardened.xyz", "https://ntfy.sh"];
+let BOARD_HOSTS = ["https://ntfy.envs.net", "https://ntfy.mzte.de", "https://ntfy.sh"];
 const BOARD_GOOD_KEY = "gaoshu_board_host_v1";
 const BOARD_TTL_H = 12;
 const BOARD_POLL_MS = 20000;   /* 仅 SSE 不可用时的兜底轮询间隔 */
