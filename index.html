@@ -1546,8 +1546,9 @@ const Board = {
       const local = loadRank();
       const remoteIds = new Set(remote.map(r => r.id));
       saveRankList(mergeRankLists(local, remote));
-      /* 本机有、云端没有的记录补发；每条只发一次，不会重复 */
-      const missing = local.filter(r => r && r.id && !remoteIds.has(r.id));
+      /* 本机有、云端没有的"最近 12 小时"的记录补发（更早的云端也留不住，推上去反而制造旧数据） */
+      const cutoff = Date.now() - BOARD_TTL_H * 3600 * 1000;
+      const missing = local.filter(r => r && r.id && !remoteIds.has(r.id) && (r.ts || 0) > cutoff);
       for(const rec of missing){ await this.pushOne(rec); }
       this.lastSync = Date.now();
       this.status = "ok";
